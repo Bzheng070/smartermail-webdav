@@ -115,3 +115,11 @@ chunk_size = 16M
   git checkout v1.0.0
   docker compose up -d --build || docker-compose up -d --build
   ```
+
+---
+
+## 版本紀錄
+- **`v2.0.2`**：修正分塊上傳的 multipart 檔名為與瀏覽器一致的 `blob`（完整相容超長中文 / `.cdcrypto` 加密檔名）、直接解析 `/api/upload` 最後一塊回應進行即時大小核對、強化目錄刷新回退邏輯。
+- **`v2.0.1`**：支援讀取 `X-Expected-Entity-Length` 等標頭，讓 CloudDrive2 加密串流上傳走 **0 硬碟暫存**；空間不足時明確回報 `507`。
+- **`v2.0.0`**：新增 S3 相容介面（Port `19000`，含 AWS SigV4 與 Multipart Upload）、單檔多線程 2 MiB 分塊加速、上傳後遠端檔案大小核對，以及 `/_admin` 網頁管理後台升級。
+- **`v1.0.0`**：初始純 WebDAV 版本（含 `/_admin` 網頁管理後台、2 MiB 分塊串流、0-byte 佔位檔相容與 WebDAV Quota 回報）。
