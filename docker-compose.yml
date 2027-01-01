@@ -3,14 +3,17 @@ services:
     build: .
     container_name: smartermail-webdav
     restart: unless-stopped
-    # 預設對區網 / Tailscale 開啟 18080 port（避開常見的 8080 衝突）
-    # • 如需換別的 port，把左邊的 18080 改成你想要的號碼即可（例如 "9090:8080"）
-    # • 若設定完畢後只允許本機存取，可改成 "127.0.0.1:18080:8080"
+    # 18080: WebDAV 介面（/）與網頁管理後台（/_admin）
+    # 19000: S3 相容介面（支援 AWS SigV4 與 Multipart Upload，可安全透過 CF Tunnel 傳大檔）
+    # 如需更換 port，只需改冒號左邊的數字
     ports:
       - "18080:8080"
+      - "19000:9000"
     volumes:
       # 持久化網頁後台（/_admin）儲存的設定檔 /data/config.json
       - smartermail-webdav-data:/data
+      # 選配：若經常用 S3 Multipart 上傳數 GB 大檔且容器系統槽空間較小，可將暫存掛載到大容量硬碟：
+      # - /mnt/usb/smwebdav-tmp:/tmp/smwebdav
     # 選配：若偏好用 .env 預填帳密，可參考 .env.example 建立 .env 並取消下方註解
     # env_file:
     #   - .env

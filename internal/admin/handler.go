@@ -98,6 +98,14 @@ type configPayload struct {
 	Debug               bool   `json:"debug"`
 	CacheTTLSeconds     int    `json:"cacheTtlSeconds"`
 	ChunkSizeMiB        int    `json:"chunkSizeMiB"`
+	UploadConcurrency   int    `json:"uploadConcurrency"`
+	VerifyUpload        bool   `json:"verifyUpload"`
+
+	S3Enabled   bool   `json:"s3Enabled"`
+	S3Bucket    string `json:"s3Bucket"`
+	S3Region    string `json:"s3Region"`
+	S3AccessKey string `json:"s3AccessKey"`
+	S3SecretKey string `json:"s3SecretKey"`
 }
 
 func (h *Handler) handleGetConfig(w http.ResponseWriter) {
@@ -119,6 +127,14 @@ func (h *Handler) handleGetConfig(w http.ResponseWriter) {
 		"debug":                  cfg.Debug,
 		"cacheTtlSeconds":        int(cfg.CacheTTL.Seconds()),
 		"chunkSizeMiB":           chunkMiB,
+		"uploadConcurrency":      cfg.UploadConcurrency,
+		"verifyUpload":           cfg.VerifyUpload,
+		"s3Enabled":              cfg.S3Enabled,
+		"s3Ready":                cfg.IsS3Ready(),
+		"s3Bucket":               cfg.S3Bucket,
+		"s3Region":               cfg.S3Region,
+		"s3AccessKey":            cfg.S3AccessKey,
+		"hasS3SecretKey":         cfg.S3SecretKey != "",
 	})
 }
 
@@ -146,6 +162,23 @@ func (h *Handler) buildCandidate(req configPayload) config.Config {
 	if req.ChunkSizeMiB >= 1 && req.ChunkSizeMiB <= 64 {
 		next.ChunkSize = int64(req.ChunkSizeMiB) * 1024 * 1024
 	}
+	if req.UploadConcurrency >= 1 && req.UploadConcurrency <= 16 {
+		next.UploadConcurrency = req.UploadConcurrency
+	}
+	next.VerifyUpload = req.VerifyUpload
+
+	next.S3Enabled = req.S3Enabled
+	if b := strings.TrimSpace(req.S3Bucket); b != "" {
+		next.S3Bucket = b
+	}
+	if r := strings.TrimSpace(req.S3Region); r != "" {
+		next.S3Region = r
+	}
+	next.S3AccessKey = strings.TrimSpace(req.S3AccessKey)
+	if req.S3SecretKey != "" {
+		next.S3SecretKey = req.S3SecretKey
+	}
+
 	next.Normalize()
 	return next
 }
@@ -174,8 +207,8 @@ func (h *Handler) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	authChanged := prev.WebDAVUsername != next.WebDAVUsername || prev.WebDAVPassword != next.WebDAVPassword
-	log.Printf("[admin] configuration updated via Web UI (smartermail=%s user=%s webdavAuth=%v)",
-		next.SmarterMailURL, next.SmarterMailUsername, next.WebDAVUsername != "" || next.WebDAVPassword != "")
+	log.Printf("[admin] configuration updated via Web UI (smartermail=%s user=%s concurrency=%d verify=%v s3Ready=%v)",
+		next.SmarterMailURL, next.SmarterMailUsername, next.UploadConcurrency, next.VerifyUpload, next.IsS3Ready())
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,

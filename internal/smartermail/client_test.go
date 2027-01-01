@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -54,14 +55,16 @@ func TestComputeResumableChunks(t *testing.T) {
 	}
 }
 
-func TestClientAuthRefreshAndChunkUpload(t *testing.T) {
+func TestClientAuthRefreshParallelChunksAndVerify(t *testing.T) {
 	var (
 		mu             sync.Mutex
 		refreshCount   atomic.Int32
 		receivedChunks = make(map[int][]byte)
+		uploadOrder    []int
 		totalChunksGot int
 		contextGot     string
 		contextDataGot string
+		reportedSize   atomic.Int64
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -83,8 +86,20 @@ func TestClientAuthRefreshAndChunkUpload(t *testing.T) {
 				"refreshToken":          "ref-2",
 				"accessTokenExpiration": time.Now().UTC().Add(30 * time.Minute).Format(time.RFC3339),
 			})
+		case "/api/v1/filestorage/folder":
+			sz := reportedSize.Load()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"folder": map[string]any{
+					"name": "backups",
+					"path": "/backups/",
+					"files": []map[string]any{
+						{"id": "f1", "fileName": "big.bin", "size": sz, "folderPath": "/backups/"},
+					},
+				},
+			})
 		case "/api/upload":
-			// Force one 401 on initial token to verify automatic refresh + retry
+			// Force 401 on initial token to verify thread-safe refresh + retry
 			if r.Header.Get("Authorization") == "Bearer tok-initial" {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
@@ -109,6 +124,7 @@ func TestClientAuthRefreshAndChunkUpload(t *testing.T) {
 
 			mu.Lock()
 			receivedChunks[chunkNum] = data
+			uploadOrder = append(uploadOrder, chunkNum)
 			totalChunksGot = totChunks
 			contextGot = r.FormValue("context")
 			contextDataGot = r.FormValue("contextData")
@@ -122,34 +138,38 @@ func TestClientAuthRefreshAndChunkUpload(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	// 6500 bytes with 1024 chunkSize -> 6 chunks: 1..5 in parallel (concurrency=3), then chunk 6 strictly last
+	payload := bytes.Repeat([]byte("A1B2C3D4E5"), 650)
+	reportedSize.Store(int64(len(payload)))
+
 	cfg := config.Config{
 		SmarterMailURL:      srv.URL,
 		SmarterMailUsername: "user@example.com",
 		SmarterMailPassword: "secret",
-		ChunkSize:           1024, // 1 KiB chunks for fast test
+		ChunkSize:           1024,
+		UploadConcurrency:   3,
+		VerifyUpload:        true,
 		UploadMaxRetries:    2,
 		HTTPTimeout:         10 * time.Second,
 		UploadTimeout:       10 * time.Second,
 	}
 	client := NewClient(config.NewStore(cfg))
 
-	// 2500 bytes with 1024 chunkSize -> floor(2500/1024)=2 chunks: [1024, 1476]
-	payload := bytes.Repeat([]byte("A1B2C3D4E5"), 250)
 	if err := client.UploadStream(context.Background(), "/backups/", "big.bin", "application/octet-stream", int64(len(payload)), bytes.NewReader(payload)); err != nil {
 		t.Fatalf("UploadStream failed: %v", err)
 	}
 
 	if refreshCount.Load() != 1 {
-		t.Fatalf("expected 1 token refresh, got %d", refreshCount.Load())
+		t.Fatalf("expected exactly 1 token refresh under concurrent upload, got %d", refreshCount.Load())
 	}
-	if totalChunksGot != 2 {
-		t.Fatalf("expected 2 chunks, got %d", totalChunksGot)
+	if totalChunksGot != 6 {
+		t.Fatalf("expected 6 chunks, got %d", totalChunksGot)
 	}
-	if contextGot != "file-storage" {
-		t.Fatalf("expected context=file-storage, got %q", contextGot)
+	if uploadOrder[len(uploadOrder)-1] != 6 {
+		t.Fatalf("expected final chunk 6 to be uploaded strictly last, order=%v", uploadOrder)
 	}
-	if contextDataGot != `{"folder":"/backups/"}` {
-		t.Fatalf("unexpected contextData: %s", contextDataGot)
+	if contextGot != "file-storage" || contextDataGot != `{"folder":"/backups/"}` {
+		t.Fatalf("unexpected context=%q data=%q", contextGot, contextDataGot)
 	}
 
 	var reassembled []byte
@@ -158,5 +178,12 @@ func TestClientAuthRefreshAndChunkUpload(t *testing.T) {
 	}
 	if !bytes.Equal(reassembled, payload) {
 		t.Fatalf("reassembled payload mismatch: got %d bytes, want %d bytes", len(reassembled), len(payload))
+	}
+
+	// Verify size mismatch fails when VerifyUpload=true
+	reportedSize.Store(int64(len(payload) - 10))
+	err := client.UploadStream(context.Background(), "/backups/", "big.bin", "application/octet-stream", int64(len(payload)), bytes.NewReader(payload))
+	if err == nil || !strings.Contains(err.Error(), "verification failed") {
+		t.Fatalf("expected verification failure on size mismatch, got: %v", err)
 	}
 }

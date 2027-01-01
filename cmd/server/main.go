@@ -8,11 +8,13 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"smartermail-webdav/internal/admin"
 	"smartermail-webdav/internal/config"
+	"smartermail-webdav/internal/s3api"
 	"smartermail-webdav/internal/smartermail"
 	"smartermail-webdav/internal/webdav"
 )
@@ -34,15 +36,21 @@ func main() {
 		if _, err := client.EnsureAuthenticated(initCtx); err != nil {
 			log.Printf("warning: initial SmarterMail login failed (%v); you can fix credentials at /_admin", err)
 		} else {
-			log.Printf("authenticated with SmarterMail at %s as %s", cfg.SmarterMailURL, cfg.SmarterMailUsername)
+			log.Printf("authenticated with SmarterMail at %s as %s (concurrency=%d, verify=%v)",
+				cfg.SmarterMailURL, cfg.SmarterMailUsername, cfg.UploadConcurrency, cfg.VerifyUpload)
 		}
 		cancel()
 	} else {
-		log.Printf("SmarterMail credentials not configured yet — open http://127.0.0.1%s/_admin in your browser to configure", cfg.ListenAddr)
+		log.Printf("SmarterMail credentials not configured yet — open http://<host-ip>:18080/_admin in your browser to configure")
 	}
 
 	davHandler := webdav.NewHandler(store, client)
 	adminHandler := admin.NewHandler(store, client)
+	s3Handler := s3api.NewHandler(store, client)
+
+	janitorCtx, janitorCancel := context.WithCancel(context.Background())
+	defer janitorCancel()
+	s3Handler.StartJanitor(janitorCtx, 24*time.Hour)
 
 	rootHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/_admin" || strings.HasPrefix(r.URL.Path, "/_admin/") {
@@ -52,7 +60,7 @@ func main() {
 		davHandler.ServeHTTP(w, r)
 	})
 
-	srv := &http.Server{
+	davSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           rootHandler,
 		ReadHeaderTimeout: 30 * time.Second,
@@ -60,11 +68,26 @@ func main() {
 		IdleTimeout: 120 * time.Second,
 	}
 
+	s3Srv := &http.Server{
+		Addr:              cfg.S3ListenAddr,
+		Handler:           s3Handler,
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
 	go func() {
-		log.Printf("server listening on %s (WebDAV at /, Admin UI at /_admin, config=%s)",
+		log.Printf("WebDAV + Admin server listening on %s (WebDAV at /, Admin UI at /_admin, config=%s)",
 			cfg.ListenAddr, cfg.ConfigFile)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("server error: %v", err)
+		if err := davSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("WebDAV server error: %v", err)
+		}
+	}()
+
+	go func() {
+		log.Printf("S3 gateway listening on %s (enabled=%v, bucket=%s, ready=%v)",
+			cfg.S3ListenAddr, cfg.S3Enabled, cfg.S3Bucket, cfg.IsS3Ready())
+		if err := s3Srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("S3 server error: %v", err)
 		}
 	}()
 
@@ -72,10 +95,24 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	sig := <-sigCh
 	log.Printf("received signal %s, shutting down...", sig)
+	janitorCancel()
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer shutdownCancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		log.Printf("graceful shutdown error: %v", err)
-	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if err := davSrv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("WebDAV graceful shutdown error: %v", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if err := s3Srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("S3 graceful shutdown error: %v", err)
+		}
+	}()
+	wg.Wait()
 }

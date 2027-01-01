@@ -122,6 +122,8 @@ type Client struct {
 	quotaMu    sync.RWMutex
 	quotaCache *DiskUsage
 	quotaTime  time.Time
+
+	mkdirMu sync.Mutex
 }
 
 // ConnectionTestResult summarizes a SmarterMail connection check for the Admin UI.
@@ -760,8 +762,83 @@ func ComputeResumableChunks(totalSize, chunkSize int64) []int64 {
 	return sizes
 }
 
+// GetFolder fetches a single folder's contents via /api/v1/filestorage/folder.
+func (c *Client) GetFolder(ctx context.Context, serverFolderPath string) (*Folder, error) {
+	payload := map[string]string{
+		"folder": serverFolderPath,
+	}
+	var resp struct {
+		apiResponse
+		Folder Folder `json:"folder"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/filestorage/folder", payload, &resp); err != nil {
+		return nil, err
+	}
+	return &resp.Folder, nil
+}
+
+// EnsureFolderPath ensures all directories along davDirPath (e.g. "/backups/2027/jan")
+// exist in SmarterMail and returns the verbatim SmarterMail server folder path.
+func (c *Client) EnsureFolderPath(ctx context.Context, davDirPath string) (string, error) {
+	clean := path.Clean("/" + strings.TrimSpace(davDirPath))
+	tree, err := c.GetTree(ctx, false)
+	if err != nil {
+		return "", err
+	}
+	if folder, ok := tree.Folders[clean]; ok {
+		return folder.Path, nil
+	}
+
+	c.mkdirMu.Lock()
+	defer c.mkdirMu.Unlock()
+
+	// Re-check with fresh tree under lock to avoid redundant creates across concurrent uploads.
+	tree, err = c.GetTree(ctx, true)
+	if err != nil {
+		return "", err
+	}
+	if folder, ok := tree.Folders[clean]; ok {
+		return folder.Path, nil
+	}
+
+	parts := strings.Split(strings.Trim(clean, "/"), "/")
+	curDAV := "/"
+	curServer := tree.RootPath
+	if curServer == "" {
+		curServer = "/"
+	}
+
+	for _, seg := range parts {
+		if seg == "" {
+			continue
+		}
+		nextDAV := joinDAVPath(curDAV, seg)
+		if existing, ok := tree.Folders[nextDAV]; ok {
+			curDAV = nextDAV
+			curServer = existing.Path
+			continue
+		}
+		if err := c.CreateFolder(ctx, curServer, seg); err != nil && !errors.Is(err, ErrAlreadyExists) {
+			return "", fmt.Errorf("create folder %q under %q: %w", seg, curServer, err)
+		}
+		tree, err = c.GetTree(ctx, true)
+		if err != nil {
+			return "", err
+		}
+		created, ok := tree.Folders[nextDAV]
+		if !ok {
+			return "", fmt.Errorf("folder %q not found after creation", nextDAV)
+		}
+		curDAV = nextDAV
+		curServer = created.Path
+	}
+	return curServer, nil
+}
+
 // UploadStream streams a file of known totalSize (>0) to SmarterMail's /api/upload endpoint
-// in exact Resumable.js 2 MiB chunks without buffering the whole file in RAM or on disk.
+// in exact Resumable.js chunks. Chunks 1..N-1 upload concurrently using up to UploadConcurrency
+// workers (bounded RAM, zero disk), and the final chunk N uploads only after all prior chunks
+// succeed so SmarterMail's server-side merge has zero race conditions.
 func (c *Client) UploadStream(ctx context.Context, serverFolderPath, fileName, contentType string, totalSize int64, r io.Reader) error {
 	if totalSize <= 0 {
 		return fmt.Errorf("upload requires totalSize > 0")
@@ -773,7 +850,8 @@ func (c *Client) UploadStream(ctx context.Context, serverFolderPath, fileName, c
 		}
 	}
 
-	chunkSize := c.store.Get().ChunkSize
+	cfg := c.store.Get()
+	chunkSize := cfg.ChunkSize
 	chunkSizes := ComputeResumableChunks(totalSize, chunkSize)
 	totalChunks := len(chunkSizes)
 	identifier := makeResumableIdentifier(totalSize, fileName)
@@ -786,24 +864,11 @@ func (c *Client) UploadStream(ctx context.Context, serverFolderPath, fileName, c
 	}
 	contextData := string(contextDataBytes)
 
-	// Reusable buffer sized for the largest chunk (< 2 * chunkSize).
-	maxBuf := chunkSize
-	if last := chunkSizes[totalChunks-1]; last > maxBuf {
-		maxBuf = last
-	}
-	buf := make([]byte, maxBuf)
-
-	for i, sz := range chunkSizes {
-		chunkNum := i + 1
-		chunkData := buf[:sz]
-		if _, err := io.ReadFull(r, chunkData); err != nil {
-			return fmt.Errorf("read chunk %d/%d (%d bytes): %w", chunkNum, totalChunks, sz, err)
-		}
-
-		if err := c.uploadChunkWithRetry(ctx, chunkParams{
+	makeParams := func(chunkNum int, data []byte) chunkParams {
+		return chunkParams{
 			ChunkNumber:      chunkNum,
 			ChunkSize:        chunkSize,
-			CurrentChunkSize: sz,
+			CurrentChunkSize: int64(len(data)),
 			TotalSize:        totalSize,
 			TotalChunks:      totalChunks,
 			ContentType:      contentType,
@@ -811,15 +876,200 @@ func (c *Client) UploadStream(ctx context.Context, serverFolderPath, fileName, c
 			FileName:         fileName,
 			RelativePath:     fileName,
 			ContextData:      contextData,
-			Data:             chunkData,
-		}); err != nil {
-			return fmt.Errorf("upload chunk %d/%d of %q: %w", chunkNum, totalChunks, fileName, err)
+			Data:             data,
+		}
+	}
+
+	concurrency := cfg.UploadConcurrency
+	if concurrency < 1 {
+		concurrency = 1
+	}
+
+	if totalChunks == 1 || concurrency == 1 {
+		// Sequential path: single reusable buffer.
+		maxBuf := chunkSize
+		if last := chunkSizes[totalChunks-1]; last > maxBuf {
+			maxBuf = last
+		}
+		buf := make([]byte, maxBuf)
+		for i, sz := range chunkSizes {
+			chunkNum := i + 1
+			chunkData := buf[:sz]
+			if _, err := io.ReadFull(r, chunkData); err != nil {
+				return fmt.Errorf("read chunk %d/%d (%d bytes): %w", chunkNum, totalChunks, sz, err)
+			}
+			if err := c.uploadChunkWithRetry(ctx, makeParams(chunkNum, chunkData)); err != nil {
+				return fmt.Errorf("upload chunk %d/%d of %q: %w", chunkNum, totalChunks, fileName, err)
+			}
+		}
+	} else {
+		// Parallel path: stream chunks 1..N-1 through a bounded worker pool, then upload final chunk N.
+		workers := concurrency
+		if workers > totalChunks-1 {
+			workers = totalChunks - 1
+		}
+
+		type chunkJob struct {
+			num int
+			buf []byte
+		}
+
+		uploadCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		// Bounded buffer pool keeps total RAM strictly capped at workers * chunkSize.
+		bufPool := make(chan []byte, workers)
+		for i := 0; i < workers; i++ {
+			bufPool <- make([]byte, chunkSize)
+		}
+		jobs := make(chan chunkJob)
+
+		var (
+			wg       sync.WaitGroup
+			errOnce  sync.Once
+			firstErr error
+		)
+		setErr := func(err error) {
+			if err != nil {
+				errOnce.Do(func() {
+					firstErr = err
+					cancel()
+				})
+			}
+		}
+
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for job := range jobs {
+					err := c.uploadChunkWithRetry(uploadCtx, makeParams(job.num, job.buf))
+					bufPool <- job.buf[:cap(job.buf)]
+					if err != nil {
+						setErr(fmt.Errorf("upload chunk %d/%d of %q: %w", job.num, totalChunks, fileName, err))
+					}
+				}
+			}()
+		}
+
+		// Dispatch chunks 1 .. totalChunks-1
+		for i := 0; i < totalChunks-1; i++ {
+			var b []byte
+			select {
+			case <-uploadCtx.Done():
+				break
+			case b = <-bufPool:
+			}
+			if b == nil {
+				break
+			}
+			sz := chunkSizes[i]
+			chunkData := b[:sz]
+			if _, err := io.ReadFull(r, chunkData); err != nil {
+				bufPool <- b[:cap(b)]
+				setErr(fmt.Errorf("read chunk %d/%d (%d bytes): %w", i+1, totalChunks, sz, err))
+				break
+			}
+			select {
+			case <-uploadCtx.Done():
+				bufPool <- b[:cap(b)]
+			case jobs <- chunkJob{num: i + 1, buf: chunkData}:
+			}
+		}
+
+		close(jobs)
+		wg.Wait()
+		if firstErr != nil {
+			return firstErr
+		}
+
+		// All chunks 1..N-1 are safely stored on SmarterMail; now send final chunk N to trigger merge.
+		lastSz := chunkSizes[totalChunks-1]
+		lastBuf := make([]byte, lastSz)
+		if _, err := io.ReadFull(r, lastBuf); err != nil {
+			return fmt.Errorf("read chunk %d/%d (%d bytes): %w", totalChunks, totalChunks, lastSz, err)
+		}
+		if err := c.uploadChunkWithRetry(ctx, makeParams(totalChunks, lastBuf)); err != nil {
+			return fmt.Errorf("upload chunk %d/%d of %q: %w", totalChunks, totalChunks, fileName, err)
 		}
 	}
 
 	c.InvalidateTree()
 	c.InvalidateQuota()
+
+	if cfg.VerifyUpload {
+		if err := c.verifyUploadedFile(ctx, serverFolderPath, fileName, totalSize); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// verifyUploadedFile queries SmarterMail after the final chunk completes to confirm
+// the merged file exists and its remote size exactly matches totalSize.
+func (c *Client) verifyUploadedFile(ctx context.Context, serverFolderPath, fileName string, expectedSize int64) error {
+	delays := []time.Duration{0, 500 * time.Millisecond, 1500 * time.Millisecond}
+	var lastObservedSize int64 = -1
+	var found bool
+
+	for attempt, d := range delays {
+		if d > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(d):
+			}
+		}
+
+		// Try targeted single-folder lookup first; fall back to full tree if needed.
+		var files []FileItem
+		if folder, err := c.GetFolder(ctx, serverFolderPath); err == nil && folder != nil {
+			files = folder.Files
+		}
+		if len(files) == 0 {
+			tree, err := c.GetTree(ctx, true)
+			if err != nil {
+				if attempt == len(delays)-1 {
+					return fmt.Errorf("verify upload %q failed to refresh folder list: %w", fileName, err)
+				}
+				continue
+			}
+			for _, f := range tree.Folders {
+				if normalizeServerPath(f.Path) == normalizeServerPath(serverFolderPath) {
+					files = f.Files
+					break
+				}
+			}
+		}
+
+		found = false
+		lastObservedSize = -1
+		for _, fi := range files {
+			if fi.FileName == fileName {
+				found = true
+				lastObservedSize = fi.Size
+				if fi.Size == expectedSize {
+					if c.store.Get().Debug {
+						log.Printf("[smartermail] verified %q in %q (%d bytes)", fileName, serverFolderPath, expectedSize)
+					}
+					return nil
+				}
+			}
+		}
+	}
+
+	if !found {
+		return fmt.Errorf("upload verification failed for %q in %q: file not found on SmarterMail after upload", fileName, serverFolderPath)
+	}
+	return fmt.Errorf("upload verification failed for %q: expected %d bytes, SmarterMail reports %d bytes", fileName, expectedSize, lastObservedSize)
+}
+
+func normalizeServerPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || p == "/" {
+		return "/"
+	}
+	return "/" + strings.Trim(p, "/") + "/"
 }
 
 type chunkParams struct {
