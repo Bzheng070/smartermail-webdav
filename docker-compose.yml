@@ -1,0 +1,23 @@
+services:
+  smartermail-webdav:
+    build: .
+    container_name: smartermail-webdav
+    restart: unless-stopped
+    # 預設只監聽本機 127.0.0.1:8080（最安全，建議透過 SSH 隧道或反向代理開網頁設定）
+    # 如果你想直接用 http://<VPS_IP>:8080/_admin 開網頁設定，可暫時改成 "8080:8080"（設完 WebDAV 密碼後再依需要改回或套 HTTPS）
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      # 持久化網頁後台儲存的設定檔（/data/config.json）
+      - smartermail-webdav-data:/data
+    # 如果仍想用 .env 預設填入帳密，取消下方註解即可（網頁儲存後會優先使用 /data/config.json）
+    # env_file:
+    #   - .env
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  smartermail-webdav-data:
