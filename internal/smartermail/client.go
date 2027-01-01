@@ -885,6 +885,8 @@ func (c *Client) UploadStream(ctx context.Context, serverFolderPath, fileName, c
 		concurrency = 1
 	}
 
+	var finalResp []byte
+
 	if totalChunks == 1 || concurrency == 1 {
 		// Sequential path: single reusable buffer.
 		maxBuf := chunkSize
@@ -898,8 +900,12 @@ func (c *Client) UploadStream(ctx context.Context, serverFolderPath, fileName, c
 			if _, err := io.ReadFull(r, chunkData); err != nil {
 				return fmt.Errorf("read chunk %d/%d (%d bytes): %w", chunkNum, totalChunks, sz, err)
 			}
-			if err := c.uploadChunkWithRetry(ctx, makeParams(chunkNum, chunkData)); err != nil {
+			respBytes, err := c.uploadChunkWithRetry(ctx, makeParams(chunkNum, chunkData))
+			if err != nil {
 				return fmt.Errorf("upload chunk %d/%d of %q: %w", chunkNum, totalChunks, fileName, err)
+			}
+			if chunkNum == totalChunks {
+				finalResp = respBytes
 			}
 		}
 	} else {
@@ -943,7 +949,7 @@ func (c *Client) UploadStream(ctx context.Context, serverFolderPath, fileName, c
 			go func() {
 				defer wg.Done()
 				for job := range jobs {
-					err := c.uploadChunkWithRetry(uploadCtx, makeParams(job.num, job.buf))
+					_, err := c.uploadChunkWithRetry(uploadCtx, makeParams(job.num, job.buf))
 					bufPool <- job.buf[:cap(job.buf)]
 					if err != nil {
 						setErr(fmt.Errorf("upload chunk %d/%d of %q: %w", job.num, totalChunks, fileName, err))
@@ -989,7 +995,9 @@ func (c *Client) UploadStream(ctx context.Context, serverFolderPath, fileName, c
 		if _, err := io.ReadFull(r, lastBuf); err != nil {
 			return fmt.Errorf("read chunk %d/%d (%d bytes): %w", totalChunks, totalChunks, lastSz, err)
 		}
-		if err := c.uploadChunkWithRetry(ctx, makeParams(totalChunks, lastBuf)); err != nil {
+		var err error
+		finalResp, err = c.uploadChunkWithRetry(ctx, makeParams(totalChunks, lastBuf))
+		if err != nil {
 			return fmt.Errorf("upload chunk %d/%d of %q: %w", totalChunks, totalChunks, fileName, err)
 		}
 	}
@@ -997,8 +1005,27 @@ func (c *Client) UploadStream(ctx context.Context, serverFolderPath, fileName, c
 	c.InvalidateTree()
 	c.InvalidateQuota()
 
+	if cfg.Debug {
+		log.Printf("[smartermail] final chunk response for %q (%d bytes): %s", fileName, totalSize, truncate(strings.TrimSpace(string(finalResp)), 300))
+	}
+
 	if cfg.VerifyUpload {
-		if err := c.verifyUploadedFile(ctx, serverFolderPath, fileName, totalSize); err != nil {
+		// SmarterMail's /api/upload often returns the merged FileItem JSON directly on the final chunk.
+		if len(finalResp) > 0 {
+			var uploaded FileItem
+			if json.Unmarshal(finalResp, &uploaded) == nil && uploaded.ID != "" {
+				if uploaded.Size == totalSize {
+					if cfg.Debug {
+						log.Printf("[smartermail] verified %q directly from /api/upload response (id=%s size=%d folder=%q)",
+							uploaded.FileName, uploaded.ID, uploaded.Size, uploaded.FolderPath)
+					}
+					return nil
+				}
+				return fmt.Errorf("upload verification failed for %q: expected %d bytes, /api/upload returned %d bytes (resp=%s)",
+					fileName, totalSize, uploaded.Size, truncate(strings.TrimSpace(string(finalResp)), 300))
+			}
+		}
+		if err := c.verifyUploadedFile(ctx, serverFolderPath, fileName, totalSize, finalResp); err != nil {
 			return err
 		}
 	}
@@ -1007,10 +1034,24 @@ func (c *Client) UploadStream(ctx context.Context, serverFolderPath, fileName, c
 
 // verifyUploadedFile queries SmarterMail after the final chunk completes to confirm
 // the merged file exists and its remote size exactly matches totalSize.
-func (c *Client) verifyUploadedFile(ctx context.Context, serverFolderPath, fileName string, expectedSize int64) error {
-	delays := []time.Duration{0, 500 * time.Millisecond, 1500 * time.Millisecond}
+func (c *Client) verifyUploadedFile(ctx context.Context, serverFolderPath, fileName string, expectedSize int64, finalResp []byte) error {
+	delays := []time.Duration{0, 1 * time.Second, 2 * time.Second, 4 * time.Second}
 	var lastObservedSize int64 = -1
 	var found bool
+	var misplacedPath string
+
+	checkFiles := func(files []FileItem) (matched bool) {
+		for _, fi := range files {
+			if strings.EqualFold(fi.FileName, fileName) {
+				found = true
+				lastObservedSize = fi.Size
+				if fi.Size == expectedSize {
+					return true
+				}
+			}
+		}
+		return false
+	}
 
 	for attempt, d := range delays {
 		if d > 0 {
@@ -1021,47 +1062,62 @@ func (c *Client) verifyUploadedFile(ctx context.Context, serverFolderPath, fileN
 			}
 		}
 
-		// Try targeted single-folder lookup first; fall back to full tree if needed.
-		var files []FileItem
+		found = false
+		lastObservedSize = -1
+		misplacedPath = ""
+
+		// 1. Targeted single-folder lookup
 		if folder, err := c.GetFolder(ctx, serverFolderPath); err == nil && folder != nil {
-			files = folder.Files
-		}
-		if len(files) == 0 {
-			tree, err := c.GetTree(ctx, true)
-			if err != nil {
-				if attempt == len(delays)-1 {
-					return fmt.Errorf("verify upload %q failed to refresh folder list: %w", fileName, err)
+			if checkFiles(folder.Files) {
+				if c.store.Get().Debug {
+					log.Printf("[smartermail] verified %q in %q (%d bytes)", fileName, serverFolderPath, expectedSize)
 				}
-				continue
-			}
-			for _, f := range tree.Folders {
-				if normalizeServerPath(f.Path) == normalizeServerPath(serverFolderPath) {
-					files = f.Files
-					break
-				}
+				return nil
 			}
 		}
 
-		found = false
-		lastObservedSize = -1
-		for _, fi := range files {
-			if fi.FileName == fileName {
-				found = true
-				lastObservedSize = fi.Size
-				if fi.Size == expectedSize {
+		// 2. Always fall back to full tree refresh if not matched in GetFolder
+		tree, err := c.GetTree(ctx, true)
+		if err != nil {
+			if attempt == len(delays)-1 && !found {
+				return fmt.Errorf("verify upload %q failed to refresh folder list: %w (uploadResp=%s)",
+					fileName, err, truncate(strings.TrimSpace(string(finalResp)), 200))
+			}
+			continue
+		}
+		for _, f := range tree.Folders {
+			if normalizeServerPath(f.Path) == normalizeServerPath(serverFolderPath) {
+				if checkFiles(f.Files) {
 					if c.store.Get().Debug {
-						log.Printf("[smartermail] verified %q in %q (%d bytes)", fileName, serverFolderPath, expectedSize)
+						log.Printf("[smartermail] verified %q via folder tree in %q (%d bytes)", fileName, serverFolderPath, expectedSize)
 					}
 					return nil
 				}
 			}
 		}
+		// Check if SmarterMail placed the file in another folder (diagnostic clue)
+		if !found {
+			for davPath, fi := range tree.Files {
+				if strings.EqualFold(fi.FileName, fileName) {
+					misplacedPath = davPath
+					lastObservedSize = fi.Size
+					break
+				}
+			}
+		}
 	}
 
-	if !found {
-		return fmt.Errorf("upload verification failed for %q in %q: file not found on SmarterMail after upload", fileName, serverFolderPath)
+	respSnippet := truncate(strings.TrimSpace(string(finalResp)), 200)
+	if misplacedPath != "" {
+		return fmt.Errorf("upload verification failed for %q: expected in %q but found at %q (%d bytes; uploadResp=%s)",
+			fileName, serverFolderPath, misplacedPath, lastObservedSize, respSnippet)
 	}
-	return fmt.Errorf("upload verification failed for %q: expected %d bytes, SmarterMail reports %d bytes", fileName, expectedSize, lastObservedSize)
+	if !found {
+		return fmt.Errorf("upload verification failed for %q in %q: file not found on SmarterMail after upload (uploadResp=%s)",
+			fileName, serverFolderPath, respSnippet)
+	}
+	return fmt.Errorf("upload verification failed for %q: expected %d bytes, SmarterMail reports %d bytes (uploadResp=%s)",
+		fileName, expectedSize, lastObservedSize, respSnippet)
 }
 
 func normalizeServerPath(p string) string {
@@ -1086,7 +1142,7 @@ type chunkParams struct {
 	Data             []byte
 }
 
-func (c *Client) uploadChunkWithRetry(ctx context.Context, p chunkParams) error {
+func (c *Client) uploadChunkWithRetry(ctx context.Context, p chunkParams) ([]byte, error) {
 	cfg := c.store.Get()
 	var lastErr error
 	maxAttempts := cfg.UploadMaxRetries + 1
@@ -1099,31 +1155,31 @@ func (c *Client) uploadChunkWithRetry(ctx context.Context, p chunkParams) error 
 			backoff := time.Duration(1<<min(attempt-1, 4)) * time.Second
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return nil, ctx.Err()
 			case <-time.After(backoff):
 			}
 		}
 
-		err, permanent := c.uploadSingleChunk(ctx, p)
+		respBytes, err, permanent := c.uploadSingleChunk(ctx, p)
 		if err == nil {
-			return nil
+			return respBytes, nil
 		}
 		lastErr = err
 		if permanent || ctx.Err() != nil {
-			return err
+			return nil, err
 		}
 		if cfg.Debug {
 			log.Printf("[smartermail] chunk %d/%d retry %d/%d after error: %v", p.ChunkNumber, p.TotalChunks, attempt+1, maxAttempts-1, err)
 		}
 	}
-	return lastErr
+	return nil, lastErr
 }
 
-func (c *Client) uploadSingleChunk(ctx context.Context, p chunkParams) (err error, permanent bool) {
+func (c *Client) uploadSingleChunk(ctx context.Context, p chunkParams) (respBody []byte, err error, permanent bool) {
 	cfg := c.store.Get()
 	token, err := c.EnsureAuthenticated(ctx)
 	if err != nil {
-		return err, false
+		return nil, err, false
 	}
 
 	for authAttempt := 0; authAttempt < 2; authAttempt++ {
@@ -1146,31 +1202,33 @@ func (c *Client) uploadSingleChunk(ctx context.Context, p chunkParams) (err erro
 		}
 		for _, kv := range fields {
 			if err := mw.WriteField(kv[0], kv[1]); err != nil {
-				return err, true
+				return nil, err, true
 			}
 		}
 
-		fw, err := mw.CreateFormFile("file", p.FileName)
+		// Use "blob" as the multipart part filename (matching browser Resumable.js FormData.append("file", blob))
+		// so non-ASCII UTF-8 filenames in resumableFilename never break Content-Disposition parsing.
+		fw, err := mw.CreateFormFile("file", "blob")
 		if err != nil {
-			return err, true
+			return nil, err, true
 		}
 		if _, err := fw.Write(p.Data); err != nil {
-			return err, true
+			return nil, err, true
 		}
 		if err := mw.Close(); err != nil {
-			return err, true
+			return nil, err, true
 		}
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.SmarterMailURL+"/api/upload", &body)
 		if err != nil {
-			return err, true
+			return nil, err, true
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", mw.FormDataContentType())
 
 		res, err := c.uploadHTTP.Do(req)
 		if err != nil {
-			return err, false
+			return nil, err, false
 		}
 		respBytes, _ := io.ReadAll(io.LimitReader(res.Body, 8192))
 		res.Body.Close()
@@ -1178,20 +1236,34 @@ func (c *Client) uploadSingleChunk(ctx context.Context, p chunkParams) (err erro
 		if res.StatusCode == http.StatusUnauthorized && authAttempt == 0 {
 			token, err = c.forceReauth(ctx, token)
 			if err != nil {
-				return err, false
+				return nil, err, false
 			}
 			continue
 		}
 		if res.StatusCode >= 200 && res.StatusCode < 300 {
-			return nil, false
+			// Check for application-level failure returned inside a 200 JSON body
+			if len(respBytes) > 0 {
+				var check struct {
+					Success *bool  `json:"success"`
+					Message string `json:"message"`
+				}
+				if json.Unmarshal(respBytes, &check) == nil && check.Success != nil && !*check.Success {
+					msg := check.Message
+					if msg == "" {
+						msg = truncate(strings.TrimSpace(string(respBytes)), 200)
+					}
+					return nil, fmt.Errorf("SmarterMail rejected upload: %s", msg), true
+				}
+			}
+			return respBytes, nil, false
 		}
 
 		// Permanent errors per Resumable.js defaults: 400, 401, 403, 404, 415, 500, 501
 		isPerm := res.StatusCode == 400 || res.StatusCode == 401 || res.StatusCode == 403 ||
 			res.StatusCode == 404 || res.StatusCode == 413 || res.StatusCode == 415 || res.StatusCode == 501
-		return fmt.Errorf("HTTP %d: %s", res.StatusCode, truncate(strings.TrimSpace(string(respBytes)), 300)), isPerm
+		return nil, fmt.Errorf("HTTP %d: %s", res.StatusCode, truncate(strings.TrimSpace(string(respBytes)), 300)), isPerm
 	}
-	return ErrUnauthorized, true
+	return nil, ErrUnauthorized, true
 }
 
 func makeResumableIdentifier(totalSize int64, fileName string) string {
