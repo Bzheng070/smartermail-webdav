@@ -3,14 +3,15 @@ services:
     build: .
     container_name: smartermail-webdav
     restart: unless-stopped
-    # 預設只監聽本機 127.0.0.1:8080（最安全，建議透過 SSH 隧道或反向代理開網頁設定）
-    # 如果你想直接用 http://<VPS_IP>:8080/_admin 開網頁設定，可暫時改成 "8080:8080"（設完 WebDAV 密碼後再依需要改回或套 HTTPS）
+    # 預設對區網 / Tailscale 開啟 18080 port（避開常見的 8080 衝突）
+    # • 如需換別的 port，把左邊的 18080 改成你想要的號碼即可（例如 "9090:8080"）
+    # • 若設定完畢後只允許本機存取，可改成 "127.0.0.1:18080:8080"
     ports:
-      - "127.0.0.1:8080:8080"
+      - "18080:8080"
     volumes:
-      # 持久化網頁後台儲存的設定檔（/data/config.json）
+      # 持久化網頁後台（/_admin）儲存的設定檔 /data/config.json
       - smartermail-webdav-data:/data
-    # 如果仍想用 .env 預設填入帳密，取消下方註解即可（網頁儲存後會優先使用 /data/config.json）
+    # 選配：若偏好用 .env 預填帳密，可參考 .env.example 建立 .env 並取消下方註解
     # env_file:
     #   - .env
     logging:
