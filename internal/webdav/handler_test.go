@@ -380,7 +380,36 @@ func TestWebDAVEndToEndCloudDrive2Flow(t *testing.T) {
 		t.Fatalf("GET renamed file failed: status=%d len=%d", res.StatusCode, len(fullGot))
 	}
 
-	// 9. DELETE file & folder
+	// 6b. CloudDrive2 chunked PUT (ContentLength = -1) with X-Expected-Entity-Length streams with ZERO temp disk!
+	chunkedContent := bytes.Repeat([]byte("CD2CRYPTO!"), 450) // 4500 bytes
+	chunkedReq, err := http.NewRequest("PUT", davSrv.URL+"/backups/encrypted.cdcrypto", io.NopCloser(bytes.NewReader(chunkedContent)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunkedReq.ContentLength = -1 // force HTTP Transfer-Encoding: chunked
+	chunkedReq.SetBasicAuth("davuser", "davpass")
+	chunkedReq.Header.Set("X-Expected-Entity-Length", strconv.Itoa(len(chunkedContent)))
+	res, err = http.DefaultClient.Do(chunkedReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 201 && res.StatusCode != 204 {
+		t.Fatalf("chunked PUT with X-Expected-Entity-Length status=%d want 201/204", res.StatusCode)
+	}
+	res = doReq("GET", "/backups/encrypted.cdcrypto", nil, nil, true)
+	gotEnc, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != 200 || !bytes.Equal(gotEnc, chunkedContent) {
+		t.Fatalf("GET encrypted.cdcrypto failed: status=%d len=%d", res.StatusCode, len(gotEnc))
+	}
+
+	// 9. DELETE files & folder
+	res = doReq("DELETE", "/backups/encrypted.cdcrypto", nil, nil, true)
+	res.Body.Close()
+	if res.StatusCode != 204 {
+		t.Fatalf("DELETE encrypted.cdcrypto status=%d want 204", res.StatusCode)
+	}
 	res = doReq("DELETE", "/backups/film.mkv", nil, nil, true)
 	res.Body.Close()
 	if res.StatusCode != 204 {

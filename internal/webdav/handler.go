@@ -502,10 +502,14 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request, cleanPath st
 	}
 
 	cfg := h.store.Get()
+	totalSize, sizeSource := resolvePutContentLength(r)
+	if cfg.Debug {
+		log.Printf("[webdav] PUT %s resolvedSize=%d (source=%s rawContentLength=%d)", cleanPath, totalSize, sizeSource, r.ContentLength)
+	}
 
 	// Case 1: Explicit 0-byte placeholder (common with CloudDrive2 / FUSE / Finder).
 	// SmarterMail rejects 0-byte files (minFileSize: 1), so hold it in memory until content arrives.
-	if r.ContentLength == 0 {
+	if totalSize == 0 {
 		h.setPlaceholder(cleanPath, placeholderFile{
 			ModTime:     time.Now().UTC(),
 			ContentType: contentType,
@@ -521,10 +525,11 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request, cleanPath st
 		return
 	}
 
-	// Case 2: Known Content-Length > 0 -> direct streaming 2 MiB Resumable upload (0 disk usage!).
-	if r.ContentLength > 0 {
-		if err := h.backend.UploadStream(r.Context(), parentFolder.Path, fileName, contentType, r.ContentLength, r.Body); err != nil {
-			log.Printf("[webdav] PUT %s (%d bytes) upload error: %v", cleanPath, r.ContentLength, err)
+	// Case 2: Known size > 0 (via Content-Length or X-Expected-Entity-Length / OC-Total-Length)
+	// -> direct streaming multi-threaded 2 MiB Resumable upload with ZERO disk usage!
+	if totalSize > 0 {
+		if err := h.backend.UploadStream(r.Context(), parentFolder.Path, fileName, contentType, totalSize, r.Body); err != nil {
+			log.Printf("[webdav] PUT %s (%d bytes via %s) upload error: %v", cleanPath, totalSize, sizeSource, err)
 			http.Error(w, fmt.Sprintf("Upload to SmarterMail failed: %v", err), http.StatusBadGateway)
 			return
 		}
@@ -537,12 +542,24 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request, cleanPath st
 		return
 	}
 
-	// Case 3: Unknown Content-Length (Transfer-Encoding: chunked) -> spool to temp file to learn exact size,
-	// then stream 2 MiB chunks to SmarterMail and immediately remove temp file.
+	// Case 3: Truly unknown Content-Length (Transfer-Encoding: chunked without X-Expected-Entity-Length)
+	// -> spool to temp file to learn exact size, then stream 2 MiB chunks to SmarterMail and immediately remove temp file.
+	if cfg.Debug {
+		var hdrs []string
+		for k, vals := range r.Header {
+			if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "Cookie") {
+				continue
+			}
+			hdrs = append(hdrs, fmt.Sprintf("%s=%s", k, strings.Join(vals, ",")))
+		}
+		sort.Strings(hdrs)
+		log.Printf("[webdav] PUT %s unknown length, spooling to %s (headers: %s)", cleanPath, cfg.TempDir, strings.Join(hdrs, "; "))
+	}
+
 	tmpFile, err := os.CreateTemp(cfg.TempDir, "smwebdav-put-*")
 	if err != nil {
 		log.Printf("[webdav] PUT %s create temp file error: %v", cleanPath, err)
-		http.Error(w, "Temporary storage error", http.StatusInternalServerError)
+		http.Error(w, fmt.Sprintf("Temporary storage error: %v", err), http.StatusInsufficientStorage)
 		return
 	}
 	tmpName := tmpFile.Name()
@@ -554,7 +571,11 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request, cleanPath st
 	written, err := io.Copy(tmpFile, r.Body)
 	if err != nil {
 		log.Printf("[webdav] PUT %s spool error: %v", cleanPath, err)
-		http.Error(w, "Failed reading request body", http.StatusBadRequest)
+		if strings.Contains(strings.ToLower(err.Error()), "no space left") {
+			http.Error(w, fmt.Sprintf("Temporary storage full (%s): %v", cfg.TempDir, err), http.StatusInsufficientStorage)
+			return
+		}
+		http.Error(w, fmt.Sprintf("Failed reading/spooling request body: %v", err), http.StatusBadRequest)
 		return
 	}
 
@@ -1031,4 +1052,27 @@ func detectContentType(fileName string) string {
 
 func fileETag(f *smartermail.FileItem) string {
 	return fmt.Sprintf(`"%s-%d-%d"`, f.ID, f.Size, f.ModTime().Unix())
+}
+
+// resolvePutContentLength determines the upload size from Content-Length or standard WebDAV
+// chunked-upload length headers (such as CloudDrive2's X-Expected-Entity-Length).
+func resolvePutContentLength(r *http.Request) (int64, string) {
+	if r.ContentLength >= 0 {
+		return r.ContentLength, "Content-Length"
+	}
+	for _, hdr := range []string{
+		"X-Expected-Entity-Length",
+		"OC-Total-Length",
+		"X-Content-Length",
+		"X-Upload-Content-Length",
+	} {
+		raw := strings.TrimSpace(r.Header.Get(hdr))
+		if raw == "" {
+			continue
+		}
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n >= 0 {
+			return n, hdr
+		}
+	}
+	return -1, "unknown"
 }
