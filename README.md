@@ -9,7 +9,7 @@
 ## 核心特色
 
 - **WebDAV + S3 雙介面（同容器運行）**：
-  - **WebDAV（預設 `18080` port）**：給 CloudDrive2、檔案總管、App 直接掛載，支援 Quota 剩餘空間回報與 `0-byte` 佔位檔相容。
+  - **WebDAV（預設 `18080` port）**：給 CloudDrive2、檔案總管、App 直接掛載，支援 Quota 剩餘空間回報、`0-byte` 佔位檔相容，以及 **`X-Expected-Entity-Length` 0 硬碟串流**（完整相容 CloudDrive2 `.cdcrypto` 加密大檔上傳，不佔小主機系統碟空間）。
   - **S3 相容介面（預設 `19000` port）**：支援 AWS SigV4（含 `aws-chunked` 串流解碼）、`ListObjectsV2`、`GetObject (+Range)`、`PutObject`、`CopyObject`、`DeleteObjects` 與 **Multipart Upload**（單塊 < 100 MB，**可透過 Cloudflare Tunnel 傳數 GB 大檔！**）。
 - **單檔多線程分塊加速**：預設同時以 **3 線程** 併發上傳 2 MiB 分塊（可在 `/_admin` 調 1–16），記憶體嚴格封頂在 `線程數 × 2 MiB`，且最後一塊等前面全數成功才送出，避免伺服器合併競態。
 - **上傳後自動核對遠端檔案大小**：預設開啟，最後一塊送完後主動向 SmarterMail 查詢確認檔案確實存在且遠端 `size` 與上傳總位元組數 100% 吻合，才會回傳成功。
@@ -32,18 +32,21 @@ apt-get update && (apt-get install -y docker-compose-plugin || apt-get install -
   git clone https://github.com/Bzheng070/smartermail-webdav.git
   cd smartermail-webdav
   docker compose up -d --build || docker-compose up -d --build
+  docker builder prune -af && docker image prune -f
   ```
-- **已有舊版要更新**：
+- **已有舊版要更新**（已儲存在網頁後台的帳密位於 Docker volume，**更新不會遺失**；前後清快取可避免小容量 eMMC 爆碟）：
   ```bash
   cd ~/smartermail-webdav
+  docker builder prune -af
   git checkout -- docker-compose.yml
   git pull
   docker compose up -d --build || docker-compose up -d --build
+  docker builder prune -af && docker image prune -f
   ```
 
-確認兩個 port 都已啟動（`18080` WebDAV / `/_admin` 與 `19000` S3）：
+確認兩個 port 都已啟動（`18080` WebDAV / `/_admin` 與 `19000` S3）以及剩餘磁碟空間：
 ```bash
-docker ps | grep smartermail-webdav
+docker ps | grep smartermail-webdav && df -h /
 ```
 
 ---
@@ -65,9 +68,10 @@ http://<你的主機IP>:18080/_admin
 
 ### 步驟四：掛載使用
 
-#### A. CloudDrive2（WebDAV）
-- **伺服器網址**：`http://<你的主機IP>:18080/`（或同機 `host` 模式 `http://127.0.0.1:18080/`）
+#### A. CloudDrive2（WebDAV，推薦給小容量主機）
+- **伺服器網址**：`http://<你的主機IP>:18080/`（或同機 `host` 模式 `http://127.0.0.1:18080/`；**不要填 Cloudflare Tunnel 域名**，否則超過 100 MB 會被 Cloudflare 擋）
 - **帳號 / 密碼**：步驟三設的 WebDAV 帳密。
+- 搭配 `v2.0.1+` 支援 `X-Expected-Entity-Length`，連 `.cdcrypto` 加密大檔也能 **0 硬碟暫存** 串流直傳。
 
 #### B. `rclone` / 備份軟體 / 任何 S3 客戶端（S3）
 - **Endpoint**：`http://<你的主機IP>:19000`（若掛 Cloudflare Tunnel 可填 `https://s3.你的網域.com`，走 Multipart 上傳每塊 < 100 MB 不受 CF 100 MB 單檔限制！）
@@ -91,8 +95,19 @@ chunk_size = 16M
 
 ---
 
-## 注意事項
-- **S3 Multipart 暫存空間**：單次 `PutObject` 走 0 硬碟串流；S3 Multipart 上傳大檔時各 Part 會先暫存於容器 `/tmp/smwebdav/s3parts`，合併送往 SmarterMail 成功後立刻刪除。若小主機系統槽空間較小，可在 `docker-compose.yml` 掛載外接硬碟目錄到 `/tmp/smwebdav`。
+## 注意事項與維護指令
+- **WebDAV vs S3 硬碟空間需求**：
+  - **WebDAV（`18080`）**：帶 `Content-Length` 或 `X-Expected-Entity-Length` 時為 **0 硬碟暫存**，最適合系統碟空間有限的 Armbian 小主機。
+  - **S3 Multipart（`19000`）**：單次 `PutObject` 走 0 硬碟串流；Multipart 上傳大檔時各 Part 會先暫存於 `/tmp/smwebdav/s3parts`，合併送往 SmarterMail 成功後立刻刪除。若小主機系統槽空間較小，請在 `docker-compose.yml` 掛載外接硬碟目錄到 `/tmp/smwebdav`。
+- **查看效能與記憶體用量**（待機約 10–20 MB RAM，傳檔時約每檔 20–30 MB）：
+  ```bash
+  docker stats --no-stream smartermail-webdav
+  ```
+- **查看日誌與除錯**：
+  ```bash
+  docker logs -f --tail 100 smartermail-webdav
+  ```
+  （可在 `/_admin` 進階選項勾選「開啟 Debug 日誌」）
 - **回退到純 WebDAV 舊版（`v1.0.0`）**：
   ```bash
   cd ~/smartermail-webdav
@@ -100,4 +115,3 @@ chunk_size = 16M
   git checkout v1.0.0
   docker compose up -d --build || docker-compose up -d --build
   ```
-- **查看日誌**：`docker logs -f --tail 100 smartermail-webdav`（可在 `/_admin` 進階選項開啟 Debug 日誌）。
